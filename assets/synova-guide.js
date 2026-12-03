@@ -9,13 +9,15 @@
   const cookieKey = 'synova:privacy:consent:v1';
   const welcomeKey = 'synova:guide:welcome:v1';
   const positionKey = 'synova:guide:position:v1';
-  const emergency = /(?:no\s+respira|dificultad\s+(?:grave\s+)?para\s+respirar|dolor\s+(?:fuerte\s+)?(?:en\s+el\s+)?pecho|convulsi|inconsciente|desmayo|sangrado\s+(?:abundante|que\s+no\s+para)|debilidad\s+repentina|cara\s+caida|habla\s+arrastrada|intento\s+de\s+suicidio|sobredosis|paro\s+cardiaco)/i;
-  const personalSymptoms = /(?:yo\s+tengo|me\s+duele|mi\s+hijo|mi\s+bebe|mi\s+paciente|que\s+medicamento\s+tomo|que\s+dosis|diagnostica|tengo\s+estos\s+sintomas)/i;
+  const emergency = /\b(no respira|no puedo respirar|se esta convulsionando|no reacciona|dolor (fuerte )?(en el )?pecho|dificultad (grave )?para respirar|sangrado (abundante|que no para)|inconsciente|sobredosis|paro cardiaco)\b/;
+  const conceptual = /^(que (es|son|significa)|definicion|explica|hablame de|curso[s]? de|capacitacion en)\b/;
+  const personalSymptoms = /\b(yo tengo|me duele|mi (hijo|hija|bebe|paciente)|que medicamento tomo|que dosis|diagnosticame|tengo (sintomas|estos sintomas|fiebre|dolor))\b/;
   const stopwords = new Set(['quiero','curso','cursos','sobre','para','como','algo','una','uno','unos','unas','del','las','los','que','con','por','me','interesa','busco','aprender','capacitacion','tema','pregunta','salud','clinica','clinico','medicina']);
 
   let messages = [];
   let quickActions = [];
   let waiting = false;
+  let aiRequest = null;
   let motionTimer = 0;
   let ambientTimer = 0;
   let gazeTimer = 0;
@@ -154,7 +156,7 @@
           <button class="syg-icon-btn" type="button" data-action="close" aria-label="Minimizar asistente" title="Minimizar">−</button>
         </span>
       </header>
-      <div class="syg-disclosure">Orientación educativa con cursos reales de SYNOVA y respaldo de MedlinePlus. No sustituye atención médica. No escribas nombres ni datos identificables.</div>
+      <div class="syg-disclosure">Orientación educativa sobre salud y SYNOVA. Claude puede procesar tu pregunta. Evita compartir datos personales. Si es una urgencia, llama al 911 en México. <a href="${escapeHtml(config.privacyUrl)}">Privacidad</a>.</div>
       <div class="syg-messages" aria-live="polite"></div>
       <div class="syg-quick" aria-label="Opciones rápidas"></div>
       <form class="syg-composer">
@@ -206,17 +208,20 @@
 
   function sourceCard(source) {
     if (!source?.items?.length) return '';
-    return `<div class="syg-source"><span aria-hidden="true">ⓘ</span><span>Respuesta contrastada con ${escapeHtml(source.name || 'MedlinePlus.gov')}. ${source.items.map(item => `<a href="${escapeHtml(item.url)}" target="_blank" rel="noreferrer">Consultar: ${escapeHtml(item.title)}</a>`).join(' · ')}</span></div>`;
+    const references = source.items.filter(item => /^https:\/\/medlineplus\.gov\/spanish\//i.test(item?.url));
+    if (!references.length) return '';
+    return `<div class="syg-source"><span aria-hidden="true">ⓘ</span><span>${references.map(item => `<a href="${escapeHtml(item.url)}" target="_blank" rel="noreferrer">Consultar: ${escapeHtml(item.title)}</a>`).join(' · ')}</span></div>`;
   }
 
   function renderMessages() {
     messageBox.innerHTML = messages.map(message => `
       <div class="syg-message syg-message--${message.role}">
         <div class="syg-message__bubble">
-          ${message.role === 'assistant' ? `<span class="syg-message__label">SYNOVA · ASISTENTE VIRTUAL</span>` : ''}
+          ${message.role === 'assistant' ? `<span class="syg-message__label">${message.ai ? 'SYNOVA · RESPUESTA CON IA' : 'SYNOVA · ASISTENTE VIRTUAL'}</span>` : ''}
           ${escapeHtml(message.text)}
           ${courseCards(message.items)}
           ${sourceCard(message.source)}
+          ${message.club ? `<div class="syg-source"><a href="${escapeHtml(config.catalogUrl)}">Conocer el Club VIP</a></div>` : ''}
           ${message.human ? `<div class="syg-source"><span aria-hidden="true">💬</span><span><a href="${escapeHtml(config.whatsappUrl)}" target="_blank" rel="noreferrer">Abrir WhatsApp con un asesor</a>. La conversación no se transfiere automáticamente.</span></div>` : ''}
           <span class="syg-message__time">${escapeHtml(message.time || '')}</span>
         </div>
@@ -416,20 +421,6 @@
     if (value) setMotion('think', 16000);
   }
 
-  function findConcept(value) {
-    const normalized = normalize(value);
-    let best = null;
-    let bestScore = 0;
-    Object.values(knowledge).forEach(concept => {
-      (concept.aliases || []).forEach(alias => {
-        const key = normalize(alias);
-        const score = normalized === key ? 100 : normalized.includes(key) ? 60 + key.length : key.includes(normalized) && normalized.length > 3 ? 30 : 0;
-        if (score > bestScore) { best = concept; bestScore = score; }
-      });
-    });
-    return best;
-  }
-
   function explainConcept(concept) {
     const recommendations = findNamedCourses(concept.courses || [], 3);
     const suffix = recommendations.length ? '\n\nPara llevar este tema a la práctica, te recomiendo estos cursos del Club VIP:' : '';
@@ -442,8 +433,8 @@
     ]);
   }
 
-  function explainMembership() {
-    reply('El Club VIP reúne el catálogo completo de cursos clínicos, clases en vivo, materiales, juegos de práctica, herramientas y certificados verificables. Puedes crear una cuenta gratis y después activar la membresía que mejor se adapte a tu ritmo.', { items:config.courses.slice(0, 2) });
+  function explainMembership(text) {
+    reply(text || 'El Club VIP reúne cursos clínicos en línea, clases en vivo, materiales, ejercicios, herramientas clínicas y comunidad profesional. Los certificados de los cursos que los otorgan tienen folio verificable. Puedes registrarte gratis y probar las primeras clases de un curso de bienvenida. Consulta los planes mensual y anual en el Club VIP.', { club:true });
     setQuick([
       { label:'Preparar mi ruta', value:'route', primary:true },
       { label:'Explorar cursos', value:'courses' },
@@ -491,44 +482,45 @@
     ]);
   }
 
-  async function askMedlinePlus(value) {
-    setWaiting(true);
+  async function askGuide(value) {
     const controller = new AbortController();
-    // Railway puede necesitar unos segundos extra al despertar; el servidor
-    // conserva su propio límite de 8 s para la consulta a MedlinePlus.
-    const timeoutId = window.setTimeout(() => controller.abort(), 15000);
+    aiRequest = controller;
+    setQuick([]);
+    setWaiting(true);
+    const timeoutId = window.setTimeout(() => controller.abort(), 14000);
+    let body;
     try {
-      const response = await fetch(`${config.apiBase}/api/assistant/health-topic`, {
+      const response = await fetch(`${config.apiBase}/api/assistant/chat`, {
         method:'POST',
         headers:{ Accept:'application/json', 'Content-Type':'application/json' },
-        body:JSON.stringify({ query:value }),
+        body:JSON.stringify({ question:value }),
         signal:controller.signal
       });
-      const body = await response.json().catch(() => ({}));
-      if (!response.ok || !Array.isArray(body.items) || !body.items.length) throw new Error(body.error || 'Sin resultados');
-      const lead = body.items[0];
-      const related = rankCourses([value, lead.title], 3);
-      const directAnswer = lead.summary
-        ? `${lead.title}: ${lead.summary}`
-        : `${lead.title} es el tema de salud que mejor coincide con tu consulta. Puedo ayudarte a relacionarlo con formación clínica disponible en SYNOVA.`;
-      const text = `${directAnswer}${related.length ? '\n\nSi quieres profundizar y llevarlo a la práctica, te recomiendo:' : ''}`;
-      reply(text, { items:related, source:{ name:body.source, items:body.items.slice(0, 2) } });
-      setQuick([
-        { label:'Profundizar otro tema', value:'question' },
-        { label:'Buscar un curso', value:'courses' },
-        { label:'Preparar mi ruta', value:'route', primary:true },
-        { label:'Volver al menú', value:'home' }
-      ]);
-    } catch (_) {
-      const related = rankCourses(value, 3);
-      const text = related.length
-        ? 'No pude consultar la fuente clínica de respaldo en este momento, pero sí encontré formación relacionada dentro de SYNOVA:'
-        : 'No pude consultar la fuente clínica de respaldo en este momento. Puedo ayudarte a reformular el tema, explorar conceptos frecuentes o hablar con un asesor.';
-      reply(text, { items:related });
-      setQuick([{ label:'Ver conceptos', value:'concepts' }, { label:'Buscar cursos', value:'courses' }, { label:'Hablar con un asesor', value:'human' }]);
-    } finally {
-      window.clearTimeout(timeoutId);
+      body = await response.json();
+    } catch (_) { body = null; }
+    finally { window.clearTimeout(timeoutId); }
+
+    if (aiRequest !== controller) return;
+    aiRequest = null;
+    if (typeof body?.answer === 'string' && body.answer.trim()) {
+      if (body.category === 'membership') { explainMembership(body.answer); return; }
+      const educational = body.category === 'education';
+      reply(body.answer, { ai:body.ai === true, items:educational ? rankCourses(value, 3) : [], club:body.category === 'institutional' });
+      if (body.category === 'urgent') setQuick([]);
+      else setQuick([{ label:'Hacer otra pregunta', value:'question' }, { label:'Buscar cursos', value:'courses' }, { label:'Volver al menú', value:'home' }]);
+      return;
     }
+
+    const normalized = normalize(value);
+    const limit = body?.code === 'daily_limit' || body?.code === 'connection_limit';
+    const message = limit ? 'El cupo de IA se renueva a medianoche, hora de Ciudad de México.' : 'La guía con IA no está disponible en este momento.';
+    addMessage('assistant', message);
+    if (/\b(synova|membresia|club vip)\b/.test(normalized)) { explainMembership(); return; }
+    const topic = normalized.replace(/^(que (es|son|significa)|explicame|definicion de)\s+/, '').replace(/^(el|la|los|las|un|una)\s+/, '');
+    const concept = Object.values(knowledge).find(item => item.aliases?.some(alias => normalize(alias) === topic));
+    if (concept) { explainConcept(concept); return; }
+    reply('Puedo mostrarte conceptos revisados y cursos de SYNOVA.');
+    setQuick([{ label:'Ver conceptos', value:'concepts' }, { label:'Buscar cursos', value:'courses' }, { label:'Hablar con un asesor', value:'human' }]);
   }
 
   async function handleInput(rawValue) {
@@ -538,26 +530,22 @@
     input.value = '';
     const normalized = normalize(value);
 
-    if (emergency.test(value)) {
-      reply('Esto puede ser una emergencia. Llama ahora al 911 o al número local de emergencias y sigue las instrucciones del personal. No retrases la atención por continuar este chat. Si estás con la persona, permanece a su lado y actúa solo dentro de tu capacitación.');
-      setQuick([{ label:'Hablar con un asesor de cursos', value:'human' }, { label:'Volver al menú', value:'home' }]);
+    if (emergency.test(normalized) && !conceptual.test(normalized)) {
+      reply('Esto podría ser una urgencia. Llama ahora al 911 en México o al número de emergencias de tu país. Sigue las indicaciones del personal de emergencias y busca atención inmediata.');
+      setQuick([]);
       return;
     }
 
-    if (personalSymptoms.test(value)) {
+    if (personalSymptoms.test(normalized)) {
       reply('Puedo ofrecer información educativa, pero no diagnosticar ni indicar dosis para una persona concreta. Si hay síntomas intensos, empeoramiento, dificultad para respirar, dolor de pecho, alteración del estado de conciencia o sangrado importante, busca atención urgente. Si quieres, dime el nombre general del tema y te lo explico sin datos personales.');
       setQuick([{ label:'Aprender conceptos', value:'concepts' }, { label:'Buscar un curso', value:'courses' }, { label:'Volver al menú', value:'home' }]);
       return;
     }
 
-    if (/ruta|recomienda.*curso|que curso|por donde empiezo/.test(normalized)) { openRoute('welcome'); return; }
-    if (/membresia|club vip|precio|suscripcion|que incluye/.test(normalized)) { explainMembership(); return; }
-    if (/asesor|persona|whatsapp|contacto/.test(normalized)) { offerHuman(); return; }
-    if (/catalogo|buscar curso|cursos de|curso sobre/.test(normalized)) { searchCourses(value); return; }
-
-    const concept = findConcept(value);
-    if (concept) { explainConcept(concept); return; }
-    await askMedlinePlus(value);
+    if (/^(ruta|mi ruta|por donde empiezo)$|\b(preparar mi ruta|que curso me recomiendas)\b/.test(normalized)) { openRoute('welcome'); return; }
+    if (/^(asesor|whatsapp|contacto)$|\b(hablar con un asesor|contactar a synova)\b/.test(normalized)) { offerHuman(); return; }
+    if (/^(catalogo|buscar cursos?)$/.test(normalized)) { showCourseTopics(); return; }
+    await askGuide(value);
   }
 
   function offerHuman() {
@@ -566,9 +554,11 @@
   }
 
   function resetConversation() {
+    aiRequest?.abort();
+    aiRequest = null;
     messages = [{ role:'assistant', text:'¡Hola! Soy la guía virtual de SYNOVA. Puedo explicarte temas de salud, recomendar cursos reales o preparar una ruta personalizada. ¿Qué te gustaría hacer?', time:timeLabel() }];
     saveSession();
-    renderMessages();
+    setWaiting(false);
     homeActions();
     setMotion('wave');
   }
